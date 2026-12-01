@@ -49,34 +49,62 @@ cfg.sim.frame 默认是 G（相对云台中心）。自车一动，G 系里的"�
 sensor_fps=50，而 keeper 按 300 Hz 叫 tick()，同一份 Observation 会被反复
 送进来。时间戳没变就跳过量测更新，否则滤波器会被同一帧更新六次。
 """
-from __future__ import annotations
+#总线：公告板
+#火控：打谁？云台转到多少度？这一帧要不要扣扳机？
+#电控：接不接收这个建议；云台电机怎么转；扳机能不能真的扣下去；弹丸什么时候出膛。
+#调用工具
+#import 工具包：把整个工具箱搬进来，用的时候写 工具包.工具
+from __future__ import annotations #提前打个招呼
 
 import math
-from collections import deque
-from dataclasses import dataclass, field
+#math.atan2(y, x)：算角度
+#math.hypot(x, y)：算斜边长度
+#math.cos / math.sin：算三角函数
+#math.pi：圆周率
+#math.radians(0.3)：把 0.3 度换成弧度
+from collections import deque#deque两头都能进出的队列，这里用来存一条轨迹最近的历史点
+from dataclasses import dataclass, field#@dataclass:不用自己写一大堆 __init__//field:每个对象都新建一个自己的列表
 from typing import Deque, Dict, List, Optional, Tuple
+#Deque：双端队列的类型写法。
+#Dict[int, _Track]：字典，键是整数，值是 _Track。
+#List[Prediction]：装 Prediction 的列表。
+#Optional[float]：要么是小数，要么是空（None）。
+#Tuple[np.ndarray, np.ndarray, float]：固定三个东西的元组。
+import numpy as np#as另一个名字
+#np.asarray(...)：转成数组
+#np.zeros(...)、np.eye(...)：造全 0、造单位矩阵
+#np.linalg.norm(...)：求长度
+#A @ B：矩阵乘法
+#np.all(...)、np.any(...)：判断是不是全都/至少一个满足
 
-import numpy as np
-
-from config import cfg
-from core.algorithms.filters.kalman import KalmanFilter
-from core.algorithms.math.angle import safe_angle_sub
-from core.algorithms.math.transform import rpy_to_R
-from core.bus import public_bus
+from config import cfg#整个项目的配置总表
+from core.algorithms.filters.kalman import KalmanFilter#卡尔曼滤波器
+from core.algorithms.math.angle import safe_angle_sub#拿safe_angle_sub函数算两个角度之间的差，并且处理好 ±180 度跨界的问题
+from core.algorithms.math.transform import rpy_to_R#“横滚、俯仰、偏航”三个角，变成一个 3×3 的旋转矩阵
+from core.bus import public_bus#public_bus() 会拿到“公开总线”这个对象。这个文件里用它发控制指令
 from core.bus.dataflow import Prediction, ShotSolution
-from core.bus.messages import PublicMessages
+#Prediction：给渲染看的预测，里面装“目标未来在哪、朝哪、时间戳”等。
+#ShotSolution：给电控用的控制指令，里面装“云台 yaw、pitch、提前量、要不要开火”等。这个文件的 step() 最后返回 Prediction，同时把 ShotSolution 发到总线。
+from core.bus.messages import PublicMessages#发消息时要告诉总线“发到哪个频道”
 from core.bus.public_bus import debug_plot, debug_text
+#debug_plot(...)：把数值发到曲线面板，画成线。
+#debug_text(...)：把一句话发到信息面板，显示在屏幕上。
+# 在游戏里看到轨迹号、距离、转速、开火状态
 from core.entities.property.entity_types import EntityType, TargetType
+#EntityType：具体是什么实体，比如 EntityType.Rune（符）、EntityType.Outpost（前哨）。
+#TargetType：粗一点的分类，只有 ROBOT、OUTPOST、RUNE 三种，用来决定预测发到哪条通道。
 from core.interfaces.tracker import Tracker, register_tracker
-from custom.components.traj_solvers.tjurm_traj_solver import TjurmTrajSolver
+#Tracker：跟踪器的“父类/接口”，规定必须有一个 step()。
+#register_tracker：注册用的装饰器。
+from custom.components.traj_solvers.tjurm_traj_solver import TjurmTrajSolver#弹道解算器
 
 # ------------------------------------------------------------------ 可调参数
-_STATE_DIM = 6            # [x, y, z, vx, vy, vz]
-
-_ACCEL_NOISE = 20.0       # 过程噪声谱密度 (m^2/s^3)
+_STATE_DIM = 6            #记6个数 [x, y, z（在哪）, vx, vy, vz（多快）]
+                          #噪声：随机误差
+_ACCEL_NOISE = 20.0       # 过程噪声谱密度 (m^2/s^3)我允许目标偷偷加速多少
 _MEAS_SIGMA = 0.06        # 单帧位置噪声 (m)。实测约束 PnP 后约 2~3 cm，留余量
-_INIT_POS_VAR = 0.25
-_INIT_VEL_VAR = 25.0
+_INIT_POS_VAR = 0.25      # 位置方差
+_INIT_VEL_VAR = 25.0      # 速度方差
 
 # 关联门限必须**小于相邻装甲板的间距**，否则观测会被配到隔壁那块板上，
 # 两条 track 互相拽、位姿来回跳（现象是"观测准、跟踪飘"）。
@@ -84,6 +112,7 @@ _INIT_VEL_VAR = 25.0
 # 前哨三块板在半径 0.275 m 的圆上，间距 0.275*sqrt(3) ≈ 0.476 m。
 _GATE_BASE = 0.18
 _GATE_GROWTH = 1.5
+#门限：gate=0.18+1.5*丢了多少秒
 
 _COAST_LIMIT = 0.12       # 最后一次观测后还能"续瞄"多久 (s)
 _TRACK_LIFE = 0.35        # 彻底丢失多久后删掉这条 track (s)
@@ -95,35 +124,42 @@ _RING_MIN_SAMPLES = 4     # 少于这个数不拟合
 _RING_MAX_RESIDUAL = 0.06 # 拟合残差 (m) 超过它认为"不是绕轴转"
 _RING_RANGE = (0.10, 1.20)  # 半径的合理区间 (m)
 
-_FIRE_YAW_TOL = math.radians(0.3)
-_FIRE_PITCH_TOL = math.radians(0.3)
-_FIRE_FACING_MIN = 0.20
+_FIRE_YAW_TOL = math.radians(0.3)#转成弧度
+_FIRE_PITCH_TOL = math.radians(0.3)#转成弧度
+_FIRE_FACING_MIN = 0.20#要求大于 0.2，大约等于“偏离正面不超过 78 度”。再偏就不打，因为打了也大概率擦边或打背面。
 
-_DEFAULT_FLY = 0.20
-_FIRE_DELAY = 0.02
+_DEFAULT_FLY = 0.20#先假设子弹飞 0.2 秒，用这个时间去猜目标未来位置；后面解出真实飞行时间，会再猜一次。
+_FIRE_DELAY = 0.02#从“决定开火”到子弹真正出膛，仿真里延迟 20 毫秒。所以预测命中位置时，要把这 20 毫秒也算进去。
 
 _TYPE_RANK = {TargetType.ROBOT: 0.0, TargetType.OUTPOST: 0.15, TargetType.RUNE: 0.5}
-
+#普通车：加 0前哨：加 0.15符：加 0.5
+#分数越小越先打
 
 # ------------------------------------------------------------------ 旋转模型
 @dataclass
-class _Ring:
+class _Ring:#装结果的小盒子
     """一条 track 的"绕圆心旋转"模型。
 
     静止时 center 无意义；只要半径和残差合理就当成有效模型。
     """
 
-    center: np.ndarray
-    radius: float
-    omega: float
-    residual: float
-    omega_t: float          # omega 对应的时刻
+    center: np.ndarray#圆心
+    radius: float#半径
+    omega: float#转多快
+    residual: float#圆画得准不准，平均每个点偏离多少米。
+    omega_t: float          # omega 对应的时刻。angle = omega * (t - omega_t)
 
 
 def _fit_ring(samples) -> Optional[_Ring]:
+    #samples：输入，一串历史样本。
+    #-> Optional[_Ring]：返回值要么是一个 _Ring，要么是 None。
     """从 (t, pos, normal, psi) 样本拟合 center / radius / omega。
+    t：时间。
+    pos：板心位置。
+    normal：板子正面朝外的方向。
+    psi：板的偏航角（这个函数里没用到
 
-    模型（**只在水平面内**）：pos_xy = center_xy + r * n_xy
+    模型（**只在水平面内**）：pos_xy = center_xy + r * n_xy（板心的平面位置 = 圆心 + 半径 × 法线的水平方向）
     板绕 z 轴转，法向的水平分量永远从车心指向板心，所以对 (center_xy, r)
     是线性的，直接最小二乘。
 
@@ -134,80 +170,108 @@ def _fit_ring(samples) -> Optional[_Ring]:
     最小二乘只好折中——实测会把圆心和半径带偏，进而把 omega 低估 15%。
     旋转本来就只发生在水平面内，降到二维既正确又更稳。
     """
-    if len(samples) < _RING_MIN_SAMPLES:
+    if len(samples) < _RING_MIN_SAMPLES:#
         return None
 
     A = np.zeros((2 * len(samples), 3), float)
     b = np.zeros(2 * len(samples), float)
     for i, (_t, pos, normal, _psi) in enumerate(samples):
-        n_xy = np.asarray(normal, float)[:2]
-        norm_xy = float(np.linalg.norm(n_xy))
+        n_xy = np.asarray(normal, float)[:2]#法线转成数组，只取前两个分量X,Y
+        norm_xy = float(np.linalg.norm(n_xy))#算这个水平法线的长度
         if norm_xy < 1e-6:
             return None                    # 板面朝上下，没有水平法向
-        n_xy = n_xy / norm_xy
-        A[2 * i:2 * i + 2, 0:2] = np.eye(2)
-        A[2 * i:2 * i + 2, 2] = n_xy
-        b[2 * i:2 * i + 2] = np.asarray(pos, float)[:2]
+        n_xy = n_xy / norm_xy#把法线变成单位向量
+        A[2 * i:2 * i + 2, 0:2] = np.eye(2)#给第 i 个样本的两行、前两列填单位矩阵
+        A[2 * i:2 * i + 2, 2] = n_xy#给这两行的第三列填 n_x、n_y。第三列对应未知数“半径 r”
+        b[2 * i:2 * i + 2] = np.asarray(pos, float)[:2]#把观测到的板心 x、y 填到方程右边
 
-    try:
+    try:#可能解不出来
         # Ridge（很小的正则）：小陀螺在一个窗口里只扫过一小段圆弧，
         # center 的切向分量几乎不可观；完全无正则时最小二乘会把圆心
         # 甩到很远、半径顶到上界。加 1e-3 的岭项把它钉在样本中心附近。
         ATA = A.T @ A
         ATb = A.T @ b
         lam = 1e-3 * float(np.trace(ATA)) / 3.0
-        sol = np.linalg.solve(ATA + lam * np.eye(3), ATb)
-    except np.linalg.LinAlgError:
+        sol = np.linalg.solve(ATA + lam * np.eye(3), ATb)#解方程(AᵀA + lam·I) · sol = Aᵀb
+    #sol = [圆心 x, 圆心 y, 半径 r]
+    except np.linalg.LinAlgError:#如果矩阵奇异、解不出来，就返回 None，不让程序崩
         return None
-    if not np.all(np.isfinite(sol)):
+    if not np.all(np.isfinite(sol)):#如果解里出现 NaN 或无穷大，也返回 None。
         return None
-
-    center_xy = sol[0:2]
-    radius = float(sol[2])
-    if not (_RING_RANGE[0] <= abs(radius) <= _RING_RANGE[1]):
+        #np.isfinite 判断是不是正常数字。
+        #np.all 要求三个数全部正常。
+        #not 是“不是”。
+    center_xy = sol[0:2]#取出圆心，检查是否合理
+    radius = float(sol[2])#取出半径
+    if not (_RING_RANGE[0] <= abs(radius) <= _RING_RANGE[1]):#半径的绝对值必须在 0.10 到 1.20 米之间
         return None
     radius = abs(radius)
 
     residual = 0.0
     for _t, pos, normal, _psi in samples:
-        n_xy = np.asarray(normal, float)[:2]
+        n_xy = np.asarray(normal, float)[:2]#再取一次水平法线并归一化。
         n_xy = n_xy / max(float(np.linalg.norm(n_xy)), 1e-9)
+        
         residual += float(np.linalg.norm(np.asarray(pos, float)[:2]
                                          - center_xy - radius * n_xy))
-    residual /= len(samples)
+        #center_xy + radius * n_xy：按拟合出的圆，这个方向上板心应该在哪。
+        #pos[:2]：实际观测到的板心。
+        #两者相减，取长度，就是这一个样本的偏差。
+        #累加到 residual。
+    residual /= len(samples)#平均偏差
     if residual > _RING_MAX_RESIDUAL:
-        return None
+        return None#这根本不是绕圈
 
     # center 保留样本的平均高度：旋转只动 xy，z 用不着，但保持可读
     center = np.array([center_xy[0], center_xy[1],
                        float(np.mean([np.asarray(s[1], float)[2] for s in samples]))], float)
+    #前面只算了圆心的 x、y，这里补一个 z。
 
-    # omega：位置相对圆心的**相位**对时间的最小二乘斜率。
+    #s[1] 是样本里的 pos。
+    #[2] 取 pos 的第三个分量，也就是高度 z。
+    #把所有样本的 z 取平均 np.mean。
+    #最后拼成三维圆心 [x, y, 平均z]
+    """# omega：位置相对圆心的**相位**对时间的最小二乘斜率。
     #
     # 不用 psi 的差分：psi 是"板在绝对系下的偏航"，每转一圈回绕一次，
     # 板在背面时又没有观测（漏一段），跨缺口解包会累错。
     # 位置相位 θ = atan2(p_y - c_y, p_x - c_x) 正是预测时"绕圆心转"的角，
-    # 用它估 omega 与预测模型天然一致。
-    ts = np.array([s[0] for s in samples], float)
+    # 用它估 omega 与预测模型天然一致。"""
+    #算转多快（omega）
+    ts = np.array([s[0] for s in samples], float)#把所有样本的时间 t 收成一个数组
     thetas = np.array([
         math.atan2(float(pos[1] - center_xy[1]), float(pos[0] - center_xy[0]))
         for _t, pos, _normal, _psi in samples
-    ], float)
+    ], float)#对每个样本，算“板心相对圆心”的角度
     for i in range(1, len(thetas)):
         thetas[i] = thetas[i - 1] + float(safe_angle_sub(thetas[i], thetas[i - 1]))
-    if float(ts[-1] - ts[0]) < 0.05:
-        return None
-    omega = float(np.polyfit(ts, thetas, 1)[0])
+    #把角度“接起来”，避免从 +π 跳到 −π 时被当成大跳变。
 
+    #safe_angle_sub(a, b) 算 a 和 b 的最短角度差，结果在 −π 到 π 之间。
+    #每一个角度 = 上一个接好的角度 + 这一小段差值。
+    #这样角度可以连续累加，比如 350°、355°、360°、365°……
+    if float(ts[-1] - ts[0]) < 0.05:
+        return None#最后一个时间减第一个时间，如果不到 0.05 秒，说明窗口太短，算转速不可靠，返回 None
+    omega = float(np.polyfit(ts, thetas, 1)[0])
+    #把“角度”对“时间”拟合一条直线。
+
+    #np.polyfit(ts, thetas, 1)：用一次多项式（直线）拟合。
+    #返回两个数：[斜率, 截距]。
+    #[0] 取斜率。
+    #斜率就是角速度 omega，单位是弧度/秒。
     return _Ring(center=center, radius=radius, omega=omega,
                  residual=residual, omega_t=float(ts[-1]))
 
-
+#把一个三维点，绕着竖直的 z 轴转一个角度，高度 z 不变
 def _rotate_z(vec, angle: float) -> np.ndarray:
     c, s = math.cos(angle), math.sin(angle)
     x, y, z = float(vec[0]), float(vec[1]), float(vec[2])
     return np.array([c * x - s * y, s * x + c * y, z], float)
+#从正上方看，点 (x, y) 绕原点转一个角度，相当于乘一个旋转矩阵：
 
+
+#[ new_x ]   [ cos  -sin ]   [ x ]
+#[ new_y ] = [ sin   cos ] · [ y ]
 
 # ------------------------------------------------------------------ 单条轨迹
 @dataclass
