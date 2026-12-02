@@ -274,29 +274,34 @@ def _rotate_z(vec, angle: float) -> np.ndarray:
 #[ new_y ] = [ sin   cos ] · [ y ]
 
 # ------------------------------------------------------------------ 单条轨迹
-@dataclass
+@dataclass#不用初始化
 class _Track:
-    track_id: int
-    entity_type: EntityType
-    armor_size: str
-    kf: KalmanFilter
-    last_t: float
-    last_update: float
-    hits: int
-    normal_world: np.ndarray
-    lit: bool
-    psi: float = 0.0
-    history: Deque = field(default_factory=lambda: deque(maxlen=64))
-    ring: Optional[_Ring] = None
-
-    @property
+    track_id: int#这条轨迹的编号
+    entity_type: EntityType#这条轨迹是什么目标，比如步兵、英雄、前哨、符。
+    armor_size: str#这条轨迹对应的板子尺寸，通常是 "small" 或 "large"。
+    kf: KalmanFilter#这条轨迹自己的卡尔曼滤波器。
+    last_t: float#最后一次“往前预测”的时间。
+    last_update: float#最后一次“看到目标、用观测更新”的时间。
+    hits: int#这条轨迹一共被观测更新了多少次
+    normal_world: np.ndarray#板子正面朝外的方向，在世界坐标里的三维单位向量。
+    lit: bool#板子/灯臂亮不亮（符）
+    psi: float = 0.0#板子在绝对坐标下的偏航角，默认 0。
+    history: Deque = field(default_factory=lambda: deque(maxlen=64))#这条轨迹最近的观测历史
+    #maxlen=64：最多存 64 条，再多了自动把最老的挤掉。
+    #field(default_factory=...)：每一条轨迹都新建一个自己的 deque，不是所有轨迹共用一个。
+    ring: Optional[_Ring] = None#这条轨迹的旋转模型，默认 None，表示“还没算出来 / 不适合绕圈”。
+    #历史点够 4 个，并且拟合通过检查，才会变成 _Ring。之后预测时如果有 ring，就绕圆心转；没有就按直线推
+    
+    #滤波器（卡尔曼滤波）（猜+纠正）[x, y, z, vx, vy, vz]
+    @property#让这个函数可以当变量用
     def pos(self) -> np.ndarray:
-        return self.kf.x[:3].copy()
+        return self.kf.x[:3].copy()#把滤波器里前三个数拿出来，复制一份，当作当前位置
 
     @property
     def vel(self) -> np.ndarray:
-        return self.kf.x[3:].copy()
+        return self.kf.x[3:].copy()#把滤波器里后三个数拿出来，当作当前速度
 
+    #猜“绝对时刻 t”时它在哪
     def predict_at(self, t: float) -> Tuple[np.ndarray, np.ndarray, float]:
         """前推到绝对时刻 t，返回 (位置, 板法向, 角速度)。
 
@@ -305,14 +310,21 @@ class _Track:
         否则退回匀速外推。
         """
         ring = self.ring
-        if ring is not None:
-            angle = ring.omega * (t - ring.omega_t)
-            offset = self.pos - ring.center
-            pos = ring.center + _rotate_z(offset, angle)
+        if ring is not None:#如果这条轨迹已经拟合出了圆（ring 不是空），就走旋转模型。
+            angle = ring.omega * (t - ring.omega_t)#这段时间转过的角度
+            offset = self.pos - ring.center#当前板心相对圆心的偏移
+            pos = ring.center + _rotate_z(offset, angle)#把这个偏移绕圆心转 angle，再加回圆心，就是“转过去之后板心在哪”。
             return pos, _rotate_z(self.normal_world, angle), ring.omega
+            #返回三样：
+            #新位置 pos
+            #板子的法向也转同样的角度（板子转，朝向也要转）
+            #角速度 omega
+        
+        #没有旋转模型时：按匀速直线推
         dt = t - self.last_t
-        return self.pos + self.vel * dt, self.normal_world.copy(), 0.0
-
+        return self.pos + self.vel * dt, self.normal_world.copy(), 0.0#self.pos + self.vel * dt：位置 = 当前位置 + 速度 × 时间
+    
+    #猜“delay 秒后”它在哪
     def predict_aim(self, delay: float) -> Tuple[np.ndarray, np.ndarray, float]:
         """前推 delay 秒（相对当前时刻）。"""
         return self.predict_at(self.last_t + delay)
@@ -322,18 +334,21 @@ def _transition(dt: float) -> Tuple[np.ndarray, np.ndarray]:
     """匀速模型的状态转移 F 与过程噪声 Q（连续白噪声加速度模型）。"""
     F = np.eye(_STATE_DIM)
     F[0, 3] = F[1, 4] = F[2, 5] = dt
-
-    q = _ACCEL_NOISE
+    #F[0,3] = dt：新的 x = 老的 x + vx × dt
+    #F[1,4] = dt：新的 y = 老的 y + vy × dt
+    #F[2,5] = dt：新的 z = 老的 z + vz × dt
+    q = _ACCEL_NOISE#允许目标偷偷加速的程度
     dt2, dt3, dt4 = dt * dt, dt * dt * dt, dt * dt * dt * dt
     Q = np.zeros((_STATE_DIM, _STATE_DIM))
     for i in range(3):
-        Q[i, i] = q * dt4 / 4.0
-        Q[i, i + 3] = Q[i + 3, i] = q * dt3 / 2.0
-        Q[i + 3, i + 3] = q * dt2
+        Q[i, i] = q * dt4 / 4.0#位置自己的不确定程度。
+        Q[i, i + 3] = Q[i + 3, i] = q * dt3 / 2.0#位置和速度之间的“关联不确定”。
+        Q[i + 3, i + 3] = q * dt2#速度自己的不确定程度。
     return F, Q
+    #F：状态转移矩阵，负责“怎么从旧状态推到新状态”。
+    #Q：过程噪声矩阵，负责“这次推动有多不确定”。
 
-
-def _target_type(entity_type: EntityType) -> TargetType:
+def _target_type(entity_type: EntityType) -> TargetType:#把“具体车型”归成“大类”
     if entity_type is EntityType.Rune:
         return TargetType.RUNE
     if entity_type is EntityType.Outpost:
