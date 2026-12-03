@@ -333,7 +333,8 @@ class _Track:
 def _transition(dt: float) -> Tuple[np.ndarray, np.ndarray]:
     """匀速模型的状态转移 F 与过程噪声 Q（连续白噪声加速度模型）。"""
     F = np.eye(_STATE_DIM)
-    F[0, 3] = F[1, 4] = F[2, 5] = dt
+    F[0, 3] = F[1, 4] = F[2, 5] = dt#新状态 = F @ 旧状态 第0行 = [1, 0, 0, dt, 0, 0]
+                                                        #旧状态 = [x, y, z, vx, vy, vz]/新 x = 老 x + 速度 × 时间
     #F[0,3] = dt：新的 x = 老的 x + vx × dt
     #F[1,4] = dt：新的 y = 老的 y + vy × dt
     #F[2,5] = dt：新的 z = 老的 z + vz × dt
@@ -357,78 +358,85 @@ def _target_type(entity_type: EntityType) -> TargetType:#把“具体车型”�
 
 
 # ------------------------------------------------------------------ 跟踪器
-@register_tracker("yours")
+@register_tracker("yours")#类写完后，自动把它登记到“跟踪器名单”里，名字叫 yours
 class YourTracker(Tracker):
     description = "我的方案：KF 多目标 + 旋转模型前推 + 弹道火控"
 
     def __init__(self):
-        self.frame = str(cfg.sim.frame).upper()
+        self.frame = str(cfg.sim.frame).upper()#读坐标配置，检查合法性
         if self.frame not in ("G", "W"):
             raise ValueError(f"sim.frame 必须是 'G' 或 'W'，实得 {self.frame!r}")
-
-        self.traj = TjurmTrajSolver()
+            #如果读出来的不是 G 也不是 W，就主动报错，不让程序继续跑。
+        
+        self.traj = TjurmTrajSolver()#造一个弹道解算器对象，存到 self.traj。
 
         a = cfg.sim.aim
-        self.rune_cooldown = float(a.rune_cooldown)
-        self.max_range = float(cfg.sim.camera.max_range)
-        self.fire_delay = float(cfg.sim.bullet.fire_delay)
+        self.rune_cooldown = float(a.rune_cooldown)#符的建议冷却时间，转成小数保存
+        self.max_range = float(cfg.sim.camera.max_range)#相机最远能看到多远，转成小数。
+        self.fire_delay = float(cfg.sim.bullet.fire_delay)#从“决定开火”到“子弹真正出膛”的延迟，转成小数
 
-        self._tracks: Dict[int, _Track] = {}
-        self._next_id = 0
-        self._last_t: Optional[float] = None
+        self._tracks: Dict[int, _Track] = {}#准备一个空字典，存所有正在跟踪的轨迹。
+        self._next_id = 0#下一条新轨迹的编号，从 0 开始。每新建一条，就加 1。
+        self._last_t: Optional[float] = None#上一帧处理的时间。
 
+        #同一帧的缓存
         self._cache_t: Optional[float] = None
         self._cache_solution: Optional[ShotSolution] = None
-
-        self._prev_cmd_t: Optional[float] = None
-        self._prev_yaw = 0.0
-        self._prev_pitch = 0.0
+        #因为相机 50 Hz 出帧，算法 300 Hz 被调用，同一帧会被反复送进来。时间戳没变，就不再更新滤波器，只把缓存的 ShotSolution 再发一遍。
+        
+        self._prev_cmd_t: Optional[float] = None#上一次发控制指令的时间。
+        self._prev_yaw = 0.0#上一次的 yaw。
+        self._prev_pitch = 0.0#上一次的 pitch。
 
     # ------------------------------------------------------------ 契约入口
     def step(self, obs, self_state) -> List[Prediction]:
-        if obs is None or self_state is None:
+        if obs is None or self_state is None:#开头先挡一下空输入
             return []
 
-        t = float(obs.timestamp)
+        t = float(obs.timestamp)#把观测里的时间转成小数，存到 t。
 
         # 同一帧被反复送进来：不重复更新滤波器。
         # 控制指令重发一次——电控每帧取最新一份，重发不改变结果。
         if self._cache_t is not None and t == self._cache_t:
             if self._cache_solution is not None:
-                public_bus().publish(PublicMessages.CONTROL, self._cache_solution)
-            return []
+                public_bus().publish(PublicMessages.CONTROL, self._cache_solution)#但把上次算好的控制指令再发一遍，保证电控每帧都能取到最新指令。
+            return []#返回空列表，表示“这一帧没有新的预测”。
 
-        gimbal_pos = np.asarray(self_state.gimbal.pos, float).reshape(3)
+        gimbal_pos = np.asarray(self_state.gimbal.pos, float).reshape(3)#把云台中心的世界坐标转成 3 个数的小数数组。
 
-        self._predict_all(t)
-        self._associate(obs, t, gimbal_pos)
-        self._prune(t)
-        self._last_t = t
+        self._predict_all(t)#让所有轨迹先“往前走”到当前时刻。
+        self._associate(obs, t, gimbal_pos)#把这一帧的观测，跟已有的轨迹配对：
+        self._prune(t)#删掉太久没更新的轨迹。
+        self._last_t = t#记住“这一帧处理到哪个时间了”。
 
+        #从所有轨迹里挑一条分数最低的。
         track = self._select(self_state, t)
-        if track is None:
-            self._cache_t = t
-            self._cache_solution = None
+        if track is None:#如果一条可用的都没有：
+            self._cache_t = t#记下这一帧的时间，表示“这帧处理过了”；
+            self._cache_solution = None#把缓存的控制指令清空，避免下一帧重复发旧指令；
             return []
 
         solution, aim_armor, fly_time = self._build_solution(track, t, self_state)
-        pred = self._build_prediction(track, t, solution, aim_armor, gimbal_pos)
+        #solution：给电控的 ShotSolution，里面有 yaw、pitch、开火建议等。
+        #aim_armor：未来时刻的瞄点（世界坐标）。
+        #fly_time：子弹飞行时间。
+        pred = self._build_prediction(track, t, solution, aim_armor, gimbal_pos)#用瞄点组装一个 Prediction，给渲染画预测点。
 
         self._cache_t = t
-        self._cache_solution = solution
+        self._cache_solution = solution#把这一帧的时间和控制指令存起来
 
-        public_bus().publish(PublicMessages.CONTROL, solution)
-        self._debug(track, solution, self_state)
+        public_bus().publish(PublicMessages.CONTROL, solution)#把控制指令发到 control 频道。
+        self._debug(track, solution, self_state)#更新调试面板：轨迹号、距离、转速、开火状态、曲线
 
-        return [pred]
+        return [pred]#返回一个列表，里面一条预测。
 
-    def reset(self) -> None:
+    def reset(self) -> None:#下一局前清空
         self._tracks.clear()
         self._next_id = 0
-        self._last_t = None
-        self._cache_t = None
-        self._cache_solution = None
-        self._prev_cmd_t = None
+        self._last_t = None#还没处理过任何帧。
+        self._cache_t = None#没有缓存的帧。
+        self._cache_solution = None#没有缓存的控制指令。
+        self._prev_cmd_t = None#没有“上一帧指令”
         self.traj.reset()
 
     # ------------------------------------------------------------ 坐标系
