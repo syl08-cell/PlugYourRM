@@ -440,59 +440,69 @@ class YourTracker(Tracker):
         self.traj.reset()
 
     # ------------------------------------------------------------ 坐标系
-    def _to_world(self, rel_pos, gimbal_pos) -> np.ndarray:
+    #G 系：以云台中心为原点。目标在云台前面 2 米，rel_pos 就是 (2, 0, 0) 左右。
+    #W 系：以场地原点为原点。目标在场地里的绝对位置，比如 (12, 5, 1)。
+    #rel_pos:相对、gimbal_pos:云台世界位置
+    #世界坐标 = 相对坐标 + 云台世界位置
+    #相对坐标 = 世界坐标 − 云台世界位置
+    def _to_world(self, rel_pos, gimbal_pos) -> np.ndarray:#把相对云台的坐标翻译成场地绝对坐标
         pos = np.asarray(rel_pos, float).reshape(3)
         return pos if self.frame == "W" else pos + gimbal_pos
 
-    def _from_world(self, pos_world, gimbal_pos) -> np.ndarray:
+    def _from_world(self, pos_world, gimbal_pos) -> np.ndarray:#把场地绝对坐标翻译回相对云台的坐标
         pos = np.asarray(pos_world, float).reshape(3)
         return pos if self.frame == "W" else pos - gimbal_pos
 
     # ------------------------------------------------------------ 滤波
-    def _predict_all(self, t: float) -> None:
+    def _predict_all(self, t: float) -> None:#所有轨迹先往前猜
         for track in self._tracks.values():
-            dt = t - track.last_t
+            dt = t - track.last_t#算时间差：从这条轨迹上次预测到现在，过了多久。
             if dt <= 0.0:
-                continue
+                continue#跳过
             F, Q = _transition(dt)
-            track.kf.predict(F, Q)
-            track.last_t = t
+            #用 _transition 造两个矩阵：
 
-    def _associate(self, obs, t: float, gimbal_pos) -> None:
-        measurements = []
-        for armor in obs.obs_armors:
-            pos_world = self._to_world(armor.rel_pos, gimbal_pos)
-            if not np.all(np.isfinite(pos_world)):
+            #F：状态怎么从旧时刻推到新时刻。
+            #Q：这次推动有多不确定。
+            track.kf.predict(F, Q)#让这条轨迹的滤波器往前推一步。
+            track.last_t = t#把“上次预测时间”更新成当前时刻。
+
+    def _associate(self, obs, t: float, gimbal_pos) -> None:#这一帧的板，跟哪条轨迹是一伙的
+        measurements = []#装这一帧所有“可用观测”
+        for armor in obs.obs_armors:#遍历这一帧的每一条观测。
+            pos_world = self._to_world(armor.rel_pos, gimbal_pos)#把观测位置换成世界坐标。
+            if not np.all(np.isfinite(pos_world)):#如果位置里有 NaN 或无穷大，这条观测就不要了
                 continue
-            rpy = np.asarray(armor.rel_rpy, float).reshape(3)
-            normal = rpy_to_R(rpy)[:, 0]
-            measurements.append((armor, pos_world, normal, float(rpy[2])))
+            rpy = np.asarray(armor.rel_rpy, float).reshape(3)#把观测里的姿态角 [roll, pitch, yaw] 转成一排三个小数
+            normal = rpy_to_R(rpy)[:, 0]#把三个角变成 3×3 旋转矩阵，再取第 0 列。第 0 列就是板子正面朝外的方向，也就是“法向”。
+            measurements.append((armor, pos_world, normal, float(rpy[2])))#把四样东西打包
 
         if not measurements:
             return
 
         candidates = []
+        #给每条轨迹找候选观测
         for track in self._tracks.values():
-            gate = _GATE_BASE + _GATE_GROWTH * max(t - track.last_update, 0.0)
+            gate = _GATE_BASE + _GATE_GROWTH * max(t - track.last_update, 0.0)#算这条轨迹这次允许的“配对范围”
             # 用旋转模型外推到本帧时刻再比距离：小陀螺转过背面时观测会断，
             # 匀速外推会把预测甩到切线方向，白丢一条 track。
-            predicted, _n_pred, _w_pred = track.predict_at(t)
-            for mi, (_armor, pos_world, _normal, _psi) in enumerate(measurements):
-                dist = float(np.linalg.norm(pos_world - predicted))
-                if dist <= gate:
-                    candidates.append((dist, track.track_id, mi))
-        candidates.sort()
+            predicted, _n_pred, _w_pred = track.predict_at(t)#把这条轨迹“推到当前时刻”，拿到预测位置。
+            for mi, (_armor, pos_world, _normal, _psi) in enumerate(measurements):#遍历每个 观测，mi 是它的编号。
+                dist = float(np.linalg.norm(pos_world - predicted))#算“观测位置”和“轨迹预测位置”之间的距离。
+                if dist <= gate:#距离在允许范围内
+                    candidates.append((dist, track.track_id, mi))#打包
+        candidates.sort()#从小到大
 
-        used_tracks, used_meas = set(), set()
+        used_tracks, used_meas = set(), set()#准备两个集合，记录“哪些 轨迹 已经配过了”“哪些 观测 已经配过了”
         for _dist, track_id, mi in candidates:
             if track_id in used_tracks or mi in used_meas:
                 continue
-            used_tracks.add(track_id)
+            used_tracks.add(track_id)#这条轨迹、这个观测都被占用了
             used_meas.add(mi)
-            self._update_track(self._tracks[track_id], measurements[mi], t)
+            self._update_track(self._tracks[track_id], measurements[mi], t)#更新轨迹
 
-        for mi, (armor, pos_world, normal, psi) in enumerate(measurements):
-            if mi not in used_meas:
+        for mi, (armor, pos_world, normal, psi) in enumerate(measurements):#遍历观测
+            if mi not in used_meas:#如果这个观测没被任何轨迹占用，说明它是新目标，开一条新轨迹。
                 self._spawn_track(armor, pos_world, normal, psi, t)
 
     def _spawn_track(self, armor, pos_world, normal, psi, t: float) -> None:
