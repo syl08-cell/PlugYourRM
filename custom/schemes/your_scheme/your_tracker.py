@@ -505,84 +505,87 @@ class YourTracker(Tracker):
             if mi not in used_meas:#如果这个观测没被任何轨迹占用，说明它是新目标，开一条新轨迹。
                 self._spawn_track(armor, pos_world, normal, psi, t)
 
-    def _spawn_track(self, armor, pos_world, normal, psi, t: float) -> None:
-        P0 = np.diag([_INIT_POS_VAR] * 3 + [_INIT_VEL_VAR] * 3)
-        x0 = np.concatenate([pos_world, np.zeros(3)])
+    def _spawn_track(self, armor, pos_world, normal, psi, t: float) -> None:#给新目标建档案
+        P0 = np.diag([_INIT_POS_VAR] * 3 + [_INIT_VEL_VAR] * 3)#造一个 6×6 的初始“不确定程度”矩阵。
+        x0 = np.concatenate([pos_world, np.zeros(3)])#造一个 6 个数的初始状态：位置+速度0
         track = _Track(
-            track_id=self._next_id,
-            entity_type=armor.entity_type,
-            armor_size=armor.armor_size,
-            kf=KalmanFilter(x0=x0, P0=P0),
-            last_t=t,
-            last_update=t,
-            hits=1,
-            normal_world=normal.copy(),
-            lit=bool(armor.lit),
-            psi=float(psi),
+            track_id=self._next_id,#用当前的下一个编号。
+            entity_type=armor.entity_type,#从观测里拿，是什么车。
+            armor_size=armor.armor_size,#板子尺寸。
+            kf=KalmanFilter(x0=x0, P0=P0),#新建一个卡尔曼滤波器，初始状态 x0、初始不确定 P0。
+            last_t=t,#上次预测时间就是现在。
+            last_update=t,#上次看到目标也是现在。
+            hits=1,#：刚看到第一帧，命中次数 1。
+            normal_world=normal.copy(),#板的法向，复制一份，防止和外面共用同一个数组。
+            lit=bool(armor.lit),#亮不亮，转成布尔值。
+            psi=float(psi),#偏航角，转成小数。
         )
-        track.history.append((t, pos_world.copy(), normal.copy(), float(psi)))
-        self._tracks[self._next_id] = track
+        track.history.append((t, pos_world.copy(), normal.copy(), float(psi)))#往历史里放第一条样本：
+        self._tracks[self._next_id] = track#把新轨迹存进字典，键就是它的编号。
         self._next_id += 1
 
-    def _update_track(self, track: _Track, measurement, t: float) -> None:
+    def _update_track(self, track: _Track, measurement, t: float) -> None:#用新观测修正老轨迹
         armor, pos_world, normal, psi = measurement
-        H = np.zeros((3, _STATE_DIM))
-        H[0, 0] = H[1, 1] = H[2, 2] = 1.0
-        R = np.eye(3) * (_MEAS_SIGMA ** 2)
-        track.kf.update(pos_world, H, R)
+        H = np.zeros((3, _STATE_DIM))#造一个 3×6 的全 0 矩阵。
+        H[0, 0] = H[1, 1] = H[2, 2] = 1.0#H @ x=[X,Y,Z]
+        
+        #准备量测噪声 R(位置观测有多不准)
+        R = np.eye(3) * (_MEAS_SIGMA ** 2)#造一个 3×3 的矩阵，对角线上都是 0.06²。
+        track.kf.update(pos_world, H, R)#把“观测位置”交给滤波器，让它结合预测做纠正。
         track.last_update = t
-        track.hits += 1
+        track.hits += 1#命中次数加一。
         track.normal_world = normal.copy()
         track.lit = bool(armor.lit)
         track.psi = float(psi)
 
-        track.history.append((t, pos_world.copy(), normal.copy(), float(psi)))
+        track.history.append((t, pos_world.copy(), normal.copy(), float(psi)))#更新历史
         while track.history and t - track.history[0][0] > _RING_WINDOW:
-            track.history.popleft()
+            track.history.popleft()#如果它距离现在超过 1 秒，就从左边扔掉，直到最老的一条在 1 秒以内。
         # 圆靶是圆盘，没有"绕轴转的板"语义，不做旋转模型
-        if track.entity_type is not EntityType.Rune:
+        if track.entity_type is not EntityType.Rune:#如果这不是符，就试着用最近 1 秒的历史，重新画一个圆。
             track.ring = _fit_ring(list(track.history))
 
-    def _prune(self, t: float) -> None:
+    def _prune(self, t: float) -> None:#删掉太久没看到的轨迹
         dead = [tid for tid, tr in self._tracks.items()
                 if t - tr.last_update > _TRACK_LIFE]
         for tid in dead:
             del self._tracks[tid]
 
     # ------------------------------------------------------------ 选板
-    def _selection_score(self, track: _Track, self_state, t: float) -> Optional[float]:
+    def _selection_score(self, track: _Track, self_state, t: float) -> Optional[float]:#一条轨迹的分数
         """一条 track 的分数（越小越该打）；不可用时返回 None。"""
-        if track.hits < _MIN_HITS:
+        if track.hits < _MIN_HITS:#这条轨迹至少被看到 3 次，才有资格被选中。
             return None
-        if self._last_t - track.last_update > _COAST_LIMIT:
+        if self._last_t - track.last_update > _COAST_LIMIT:#多久没看到它
             return None
-        if track.entity_type is EntityType.Rune and not track.lit:
+        if track.entity_type is EntityType.Rune and not track.lit:#如果它是符，而且灯没亮，就不选。
             return None
 
-        gimbal = self_state.gimbal
+        gimbal = self_state.gimbal#后面算角度、算距离，都以云台中心为原点。
         origin = np.asarray(gimbal.pos, float).reshape(3)
         # 用"飞行后的位置"打分：转得快的目标，当前角度和该打的角度不是一回事
         aim, _normal, _omega = track.predict_aim(_DEFAULT_FLY)
 
-        offset = aim - origin
-        dist = float(np.linalg.norm(offset))
+        offset = aim - origin#从云台中心指向瞄点的向量。
+        dist = float(np.linalg.norm(offset))#向量的长度
         if dist < 0.5 or dist > self.max_range:
             return None
 
         yaw_t = math.atan2(float(offset[1]), float(offset[0]))
         pitch_t = math.atan2(float(offset[2]),
                              math.hypot(float(offset[0]), float(offset[1])))
+        #算“目标方向”和“云台当前方向”差多少。
         angle_err = math.hypot(
             float(safe_angle_sub(yaw_t, float(gimbal.rpy[2]))),
             pitch_t - (-float(gimbal.rpy[1])))
 
-        return angle_err + 0.02 * dist + _TYPE_RANK[_target_type(track.entity_type)]
+        return angle_err + 0.02 * dist + _TYPE_RANK[_target_type(track.entity_type)]#最终分数
 
-    def _select(self, self_state, t: float) -> Optional[_Track]:
-        best, best_score = None, float("inf")
+    def _select(self, self_state, t: float) -> Optional[_Track]:#从所有轨迹里挑最小的
+        best, best_score = None, float("inf")#float("inf") 是正无穷大，任何正常分数都比它小，所以第一条有效轨迹一定能替换它。
         for track in self._tracks.values():
-            score = self._selection_score(track, self_state, t)
-            if score is not None and score < best_score:
+            score = self._selection_score(track, self_state, t)#给这条轨迹打分。
+            if score is not None and score < best_score:#如果分数有效，而且比当前最低分还低，就换成这条轨迹。
                 best, best_score = track, score
         return best
 
